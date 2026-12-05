@@ -2,7 +2,7 @@ import { Laminar, LaminarAttributes } from "@lmnr-ai/lmnr";
 import { type Context, ROOT_CONTEXT, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 
 import { otelSpanIdToUUID } from "../utils";
-import { requestMessages, responseMessages, type ToolCall } from "./messages";
+import { type PartState, requestMessages, responseMessages, type ToolCall } from "./messages";
 import type { OpenCodeEvent, SessionContextHook, SessionPromptHook } from "./types";
 
 // Tools that start a child session. V2 calls it `subagent`; `task` is the V1 name.
@@ -13,8 +13,8 @@ const SPAN_OUTPUT = "lmnr.span.output";
 
 interface StepState {
   span: Span;
-  text: Map<number, string>;
-  reasoning: Map<number, string>;
+  text: Map<number, PartState>;
+  reasoning: Map<number, PartState>;
   toolCalls: ToolCall[];
   // When the response finished streaming; the step itself ends only after
   // its tool calls settle, which would stretch the LLM span over them.
@@ -62,11 +62,8 @@ const fail = (span: Span, message: string) => {
   span.recordException({ name: "Error", message });
 };
 
-const joinOrdinals = (parts: Map<number, string>) =>
-  [...parts.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([, text]) => text)
-    .join("");
+const byOrdinal = (parts: Map<number, PartState>) =>
+  [...parts.entries()].sort(([a], [b]) => a - b).map(([, part]) => part);
 
 interface TokenUsage {
   input: number;
@@ -376,14 +373,17 @@ export class SessionTracer {
         const step = this.sessions
           .get(event.data.sessionID)
           ?.steps.get(event.data.assistantMessageID);
-        step?.text.set(event.data.ordinal, event.data.text);
+        step?.text.set(event.data.ordinal, { text: event.data.text, state: event.data.state });
         break;
       }
       case "session.reasoning.ended": {
         const step = this.sessions
           .get(event.data.sessionID)
           ?.steps.get(event.data.assistantMessageID);
-        step?.reasoning.set(event.data.ordinal, event.data.text);
+        step?.reasoning.set(event.data.ordinal, {
+          text: event.data.text,
+          state: event.data.state,
+        });
         break;
       }
       case "session.step.streamed": {
@@ -399,9 +399,10 @@ export class SessionTracer {
         const step = state?.steps.get(event.data.assistantMessageID);
         if (!state || !step) break;
         state.steps.delete(event.data.assistantMessageID);
-        const text = joinOrdinals(step.text);
-        const reasoning = joinOrdinals(step.reasoning);
-        if (text.length > 0) state.lastText = text;
+        const text = byOrdinal(step.text);
+        const reasoning = byOrdinal(step.reasoning);
+        const joined = text.map((part) => part.text).join("");
+        if (joined.length > 0) state.lastText = joined;
         const output = responseMessages(text, reasoning, step.toolCalls);
         if (output.length > 0) step.span.setAttribute(SPAN_OUTPUT, JSON.stringify(output));
         step.span.setAttributes(usageAttributes(event.data.tokens, event.data.cost));
@@ -423,7 +424,14 @@ export class SessionTracer {
         const name = state.toolNames.get(event.data.id) ?? "tool";
         state.steps
           .get(event.data.assistantMessageID)
-          ?.toolCalls.push({ type: "tool-call", id: event.data.id, name, input: event.data.input });
+          ?.toolCalls.push({
+            type: "tool-call",
+            id: event.data.id,
+            name,
+            input: event.data.input,
+            providerExecuted: event.data.executed,
+            ...(event.data.state ? { providerMetadata: event.data.state } : {}),
+          });
         const span = this.startSpan(state, name, {
           spanType: "TOOL",
           input: event.data.input,

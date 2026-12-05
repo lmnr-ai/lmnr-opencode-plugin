@@ -194,7 +194,10 @@ describe("SessionTracer", () => {
       content: [
         { type: "reasoning", text: "Need to run ls" },
         { type: "text", text: "Running ls." },
-        { type: "tool-call", id: "call_bash", name: "bash", input: { command: "ls" } },
+        {
+          type: "tool-call", id: "call_bash", name: "bash", input: { command: "ls" },
+          providerExecuted: true,
+        },
       ],
     }]);
     assert.equal(attr(first, "gen_ai.usage.input_tokens"), 160);
@@ -241,6 +244,45 @@ describe("SessionTracer", () => {
     assert.equal(turns.length, 2);
     assert.notEqual(turns[0]!.spanContext().traceId, turns[1]!.spanContext().traceId);
     assert.deepEqual(turns.map((s) => attr(s, SESSION_ID)), ["ses_multi", "ses_multi"]);
+  });
+
+  it("keeps reasoning parts and provider metadata so output matches the replayed history", () => {
+    const t = new SessionTracer();
+    submit(t, "ses_meta", "go");
+    t.handle(ev("session.execution.started", { sessionID: "ses_meta" }));
+    const id = "msg_meta";
+    t.handle(ev("session.step.started", {
+      sessionID: "ses_meta", assistantMessageID: id, agent: "build", model, started: clock,
+    }));
+    const rs = (n: number) => ({ openai: { itemId: `rs_${n}`, reasoningEncryptedContent: `enc${n}` } });
+    for (const n of [0, 1]) {
+      t.handle(ev("session.reasoning.ended", {
+        sessionID: "ses_meta", assistantMessageID: id, ordinal: n, text: "", state: rs(n),
+      }));
+    }
+    t.handle(ev("session.tool.input.started", {
+      sessionID: "ses_meta", assistantMessageID: id, id: "call_1", name: "bash",
+    }));
+    t.handle(ev("session.tool.called", {
+      sessionID: "ses_meta", assistantMessageID: id, id: "call_1", input: {}, executed: false,
+      state: { openai: { itemId: "fc_1" } },
+    }));
+    t.handle(ev("session.step.ended", {
+      sessionID: "ses_meta", assistantMessageID: id, finish: "tool-calls", cost: 0, tokens,
+    }));
+    t.handle(ev("session.execution.succeeded", { sessionID: "ses_meta" }));
+    const [llm] = byName(`ai.llm ${model.providerID}:${model.id}`);
+    assert.deepEqual(JSON.parse(attr(llm!, "lmnr.span.output") as string), [{
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "", providerMetadata: rs(0) },
+        { type: "reasoning", text: "", providerMetadata: rs(1) },
+        {
+          type: "tool-call", id: "call_1", name: "bash", input: {}, providerExecuted: false,
+          providerMetadata: { openai: { itemId: "fc_1" } },
+        },
+      ],
+    }]);
   });
 
   it("parents the turn under an external span context from prompt metadata", () => {
